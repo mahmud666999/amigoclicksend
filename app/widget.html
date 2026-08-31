@@ -307,17 +307,24 @@
 
   <script src="https://static.zohocdn.com/zohodeskmarketplacesdkstatic/developer_sdk/v1/js/ZohoDeskClientSDK.min.js"></script>
   <script>
-    const textarea       = document.getElementById('replyMessage');
-    const sendBtn        = document.getElementById('sendBtn');
-    const charCount      = document.getElementById('charCount');
-    const statusMsg      = document.getElementById('statusMsg');
-    const sentToInput    = document.getElementById('sent_to');
-    const mergeDropdown  = document.getElementById('mergeDropdown');
-    const insertMergeBtn = document.getElementById('insertMergeBtn');
+    // -----------------------------------------------------------------
+    // Config: the Sigma function API name that actually sends via ClickSend
+    // -----------------------------------------------------------------
+    var SEND_FUNCTION_NAME = "sendClicksendSms";
+
+    var textarea       = document.getElementById('replyMessage');
+    var sendBtn        = document.getElementById('sendBtn');
+    var charCount      = document.getElementById('charCount');
+    var statusMsg      = document.getElementById('statusMsg');
+    var sentToInput    = document.getElementById('sent_to');
+    var mergeDropdown  = document.getElementById('mergeDropdown');
+    var insertMergeBtn = document.getElementById('insertMergeBtn');
+
+    var sendBtnDefaultHtml = sendBtn.innerHTML;
 
     // Character counter & button state
     textarea.addEventListener('input', function () {
-      const len = textarea.value.length;
+      var len = textarea.value.length;
       charCount.textContent = len;
       sendBtn.disabled = len === 0;
     });
@@ -338,22 +345,28 @@
       textarea.focus();
     }
 
+    function resetSendButton() {
+      sendBtn.disabled = textarea.value.length === 0;
+      sendBtn.innerHTML = sendBtnDefaultHtml;
+    }
+
     window.onload = function () {
       ZOHODESK.extension.onload().then(function (App) {
 
- // Pre-fill phone: ticket.phone first, fall back to contact.phone
-ZOHODESK.get('ticket.phone').then(function (res) {
-  var phone = res['ticket.phone'];
-  if (phone) {
-    sentToInput.value = phone;
-    sentToInput.placeholder = '';
-  } else {
-    return ZOHODESK.get('contact.phone').then(function (r) {
-      sentToInput.value = r['contact.phone'] || '';
-      sentToInput.placeholder = 'Enter phone number';
-    });
-  }
-})
+        // Pre-fill phone: ticket.phone first, fall back to contact.phone
+        ZOHODESK.get('ticket.phone').then(function (res) {
+          var phone = res['ticket.phone'];
+          if (phone) {
+            sentToInput.value = phone;
+            sentToInput.placeholder = '';
+          } else {
+            return ZOHODESK.get('contact.phone').then(function (r) {
+              sentToInput.value = r['contact.phone'] || '';
+              sentToInput.placeholder = 'Enter phone number';
+            });
+          }
+        });
+
         // Merge field: fetch from Zoho and append to textarea
         insertMergeBtn.addEventListener('click', function () {
           var selectedField = mergeDropdown.value;
@@ -376,31 +389,79 @@ ZOHODESK.get('ticket.phone').then(function (res) {
           });
         });
 
-        // Send button
+        // -----------------------------------------------------------
+        // Send button: read config -> call sendClicksendSms function
+        // -> on success, drop the message into the reply editor too
+        // -----------------------------------------------------------
         sendBtn.addEventListener('click', function () {
           var content = textarea.value.trim();
-          if (!content) return;
+          var toNumber = sentToInput.value.trim();
+
+          if (!content) {
+            return;
+          }
+
+          if (!toNumber) {
+            showStatus('error', '✗ No destination phone number set');
+            return;
+          }
 
           sendBtn.disabled = true;
           sendBtn.textContent = 'Sending…';
+          showStatus('info', 'Reading saved configuration...');
 
-          ZOHODESK.invoke('Insert', 'ticket.replyEditor', {
-            content: '<p>' + content.replace(/\n/g, '<br>') + '</p>'
+          ZOHODESK.get('extension.config').then(function (configResponse) {
+            var extConfig = configResponse['extension.config'] || {};
+            var clicksendUsername = extConfig['clicksend_username'];
+            var clicksendApiKey = extConfig['clicksend_api_key'];
+
+            var usernameMissing = !clicksendUsername || clicksendUsername === '' || clicksendUsername === 'test';
+            var apiKeyMissing = !clicksendApiKey || clicksendApiKey === '' || clicksendApiKey === 'test';
+
+            if (usernameMissing || apiKeyMissing) {
+              throw new Error('ClickSend username/API key not set. Fill them in under this extension\'s Configuration tab.');
+            }
+
+            return ZOHODESK.get('ticket.id').then(function (ticketRes) {
+              var ticketId = ticketRes['ticket.id'] || '';
+
+              showStatus('info', 'Sending via ClickSend...');
+
+              return ZOHODESK.invoke('EXECUTE_FUNCTION', {
+                funcName: SEND_FUNCTION_NAME,
+                parameters: {
+                  clicksend_username: clicksendUsername,
+                  clicksend_api_key: clicksendApiKey,
+                  to: toNumber,
+                  message: content,
+                  ticket_id: ticketId
+                }
+              });
+            });
+          }).then(function (functionResponse) {
+            // Adjust this unwrap if EXECUTE_FUNCTION's actual response shape differs
+            var result = (functionResponse && functionResponse.details) ? functionResponse.details : functionResponse;
+            var succeeded = result && (result.success === true || result.success === 'true');
+
+            if (!succeeded) {
+              var errMsg = (result && result.error) ? result.error : 'Unknown error sending SMS.';
+              throw new Error(errMsg);
+            }
+
+            showStatus('success', '✓ SMS sent via ClickSend');
+
+            // Also drop the sent message into the ticket's reply editor as a record
+            return ZOHODESK.invoke('Insert', 'ticket.replyEditor', {
+              content: '<p>' + content.replace(/\n/g, '<br>') + '</p>'
+            });
           }).then(function () {
-            showStatus('success', '✓ Reply inserted into editor');
             textarea.value = '';
             charCount.textContent = '0';
           }).catch(function (err) {
-            showStatus('error', '✗ Failed to insert reply');
+            showStatus('error', '✗ ' + (err && err.message ? err.message : 'Failed to send SMS'));
             console.error(err);
           }).finally(function () {
-            sendBtn.disabled = false;
-            sendBtn.innerHTML = [
-              '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">',
-              '<line x1="22" y1="2" x2="11" y2="13"></line>',
-              '<polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>',
-              '</svg> Send Reply'
-            ].join('');
+            resetSendButton();
           });
         });
 
